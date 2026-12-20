@@ -121,6 +121,10 @@ static bool loadCng(void) {
     return true;
 }
 
+#elif defined(MEDMATE_USE_OPENSSL)
+#include <openssl/evp.h>
+#include <openssl/rand.h>
+
 #else
 
 static bool loadCng(void) {
@@ -301,7 +305,13 @@ bool authIsValidPassword(const char *password, const char **out_error) {
 /* ---------------- Cryptographic Primitives ---------------- */
 
 bool authCryptoAvailable(void) {
+#ifdef _WIN32
     return loadCng();
+#elif defined(MEDMATE_USE_OPENSSL)
+    return true;
+#else
+    return false;
+#endif
 }
 
 bool authGenerateRandomBytes(unsigned char *out_buf, size_t len) {
@@ -311,6 +321,11 @@ bool authGenerateRandomBytes(unsigned char *out_buf, size_t len) {
     }
     NTSTATUS status = g_cng.genRandom(NULL, out_buf, (ULONG)len, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
     return BCRYPT_SUCCESS(status);
+#elif defined(MEDMATE_USE_OPENSSL)
+    if (out_buf == NULL || len == 0) {
+        return false;
+    }
+    return RAND_bytes(out_buf, (int)len) == 1;
 #else
     (void)out_buf;
     (void)len;
@@ -370,6 +385,32 @@ bool authHashPassword(const char *password,
         return false;
     }
 
+    bytesToHex(derived, sizeof(derived), out_hash_hex);
+    memset(derived, 0, sizeof(derived));
+    return true;
+#elif defined(MEDMATE_USE_OPENSSL)
+    if (password == NULL || salt_hex == NULL || out_hash_hex == NULL ||
+        out_size < AUTH_HASH_HEX_MAX) {
+        return false;
+    }
+    unsigned char salt[AUTH_SALT_BYTES];
+    if (!hexToBytes(salt_hex, salt, sizeof(salt))) {
+        return false;
+    }
+    unsigned char derived[AUTH_HASH_BYTES];
+    int ok = PKCS5_PBKDF2_HMAC(
+        password,
+        (int)strlen(password),
+        salt,
+        (int)sizeof(salt),
+        AUTH_PBKDF2_ITERATIONS,
+        EVP_sha256(),
+        (int)sizeof(derived),
+        derived
+    );
+    if (ok != 1) {
+        return false;
+    }
     bytesToHex(derived, sizeof(derived), out_hash_hex);
     memset(derived, 0, sizeof(derived));
     return true;
@@ -450,6 +491,20 @@ bool authHashSessionToken(const char *token,
         return false;
     }
 
+    bytesToHex(digest, sizeof(digest), out_hash_hex);
+    memset(digest, 0, sizeof(digest));
+    return true;
+#elif defined(MEDMATE_USE_OPENSSL)
+    if (token == NULL || token[0] == '\0' || out_hash_hex == NULL ||
+        out_size < AUTH_HASH_HEX_MAX) {
+        return false;
+    }
+    unsigned char digest[AUTH_HASH_BYTES];
+    unsigned int digest_len = 0;
+    int ok = EVP_Digest(token, strlen(token), digest, &digest_len, EVP_sha256(), NULL);
+    if (ok != 1 || digest_len != AUTH_HASH_BYTES) {
+        return false;
+    }
     bytesToHex(digest, sizeof(digest), out_hash_hex);
     memset(digest, 0, sizeof(digest));
     return true;

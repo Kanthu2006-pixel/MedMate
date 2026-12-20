@@ -1,0 +1,15 @@
+# Render Blueprint for MedMate C Backend (with persistent SQLite disk)
+services:
+  - type: web
+    name: medmate-backend
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: MEDMATE_HOST
+        value: 0.0.0.0
+      - key: MEDMATE_DB_PATH
+        value: /data/medmate.db
+    # Note: Attach a persistent disk mounted at /data on paid plans or Railway/Fly.io
+    # so medmate.db persists across container restarts and redeploys.

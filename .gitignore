@@ -1,0 +1,30 @@
+# Compiled build artifacts
+backend/build/
+*.exe
+*.o
+*.obj
+*.a
+*.so
+*.dll
+
+# Local SQLite database files (contains user accounts & sessions)
+database/*.db
+database/*.db-journal
+database/*.db-wal
+database/*.db-shm
+*.db
+
+# Environment & deployment caches
+.env
+.env.*
+.vercel/
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# OS / editor metadata
+.DS_Store
+Thumbs.db
+*.swp
+*.tmp

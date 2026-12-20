@@ -12,21 +12,41 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+typedef SOCKET mm_socket_t;
+#define MM_INVALID_SOCKET INVALID_SOCKET
+#define MM_SOCKET_ERROR SOCKET_ERROR
+#define mm_close_socket closesocket
+#define mm_last_sock_err() WSAGetLastError()
+#else
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+typedef int mm_socket_t;
+#define MM_INVALID_SOCKET (-1)
+#define MM_SOCKET_ERROR (-1)
+#define mm_close_socket close
+#define mm_last_sock_err() errno
+#endif
 
 #define MAX_REQUEST_SIZE (256 * 1024)
 #define RECV_CHUNK_SIZE 4096
 
 static volatile bool g_stop_requested = false;
-static SOCKET g_listen_socket = INVALID_SOCKET;
+static mm_socket_t g_listen_socket = MM_INVALID_SOCKET;
 
 void requestServerStop(void) {
     g_stop_requested = true;
-    if (g_listen_socket != INVALID_SOCKET) {
-        closesocket(g_listen_socket);
-        g_listen_socket = INVALID_SOCKET;
+    if (g_listen_socket != MM_INVALID_SOCKET) {
+        mm_close_socket(g_listen_socket);
+        g_listen_socket = MM_INVALID_SOCKET;
     }
 }
 
+#ifdef _WIN32
 static BOOL WINAPI consoleCtrlHandler(DWORD ctrl_type) {
     if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT || ctrl_type == CTRL_CLOSE_EVENT) {
         requestServerStop();
@@ -34,6 +54,12 @@ static BOOL WINAPI consoleCtrlHandler(DWORD ctrl_type) {
     }
     return FALSE;
 }
+#else
+static void posixSignalHandler(int sig) {
+    (void)sig;
+    requestServerStop();
+}
+#endif
 
 static const char *httpStatusText(int code) {
     switch (code) {
@@ -51,12 +77,16 @@ static const char *httpStatusText(int code) {
     }
 }
 
-static bool sendAll(SOCKET sock, const char *data, size_t len) {
+static bool sendAll(mm_socket_t sock, const char *data, size_t len) {
     size_t total_sent = 0;
     while (total_sent < len) {
         size_t remaining = len - total_sent;
         int chunk = (remaining > 65536) ? 65536 : (int)remaining;
+#ifdef _WIN32
         int sent = send(sock, data + total_sent, chunk, 0);
+#else
+        ssize_t sent = send(sock, data + total_sent, (size_t)chunk, 0);
+#endif
         if (sent <= 0) {
             return false;
         }
@@ -65,7 +95,7 @@ static bool sendAll(SOCKET sock, const char *data, size_t len) {
     return true;
 }
 
-static void sendHttpResponse(SOCKET client,
+static void sendHttpResponse(mm_socket_t client,
                              int status_code,
                              const char *content_type,
                              const char *set_cookie,
@@ -220,10 +250,18 @@ static void extractAuthToken(const char *headers,
     }
 }
 
-static void handleClientConnection(MedMateApp *app, SOCKET client) {
+static void handleClientConnection(MedMateApp *app, mm_socket_t client) {
+#ifdef _WIN32
     DWORD timeout_ms = 5000;
     setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, (const char *)&timeout_ms, sizeof(timeout_ms));
     setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, (const char *)&timeout_ms, sizeof(timeout_ms));
+#else
+    struct timeval tv;
+    tv.tv_sec = 5;
+    tv.tv_usec = 0;
+    setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
 
     char *buffer = (char *)malloc(MAX_REQUEST_SIZE + 1);
     if (buffer == NULL) {
@@ -362,19 +400,27 @@ int runHttpServer(MedMateApp *app, const char *host, int port) {
 
     const char *bind_host = (host != NULL && host[0] != '\0') ? host : MEDMATE_DEFAULT_HOST;
 
+#ifdef _WIN32
     WSADATA wsa_data;
     if (WSAStartup(MAKEWORD(2, 2), &wsa_data) != 0) {
         fprintf(stderr, "WSAStartup failed.\n");
         return 1;
     }
-
     g_stop_requested = false;
     SetConsoleCtrlHandler(consoleCtrlHandler, TRUE);
+#else
+    g_stop_requested = false;
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGINT, posixSignalHandler);
+    signal(SIGTERM, posixSignalHandler);
+#endif
 
-    SOCKET server_sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (server_sock == INVALID_SOCKET) {
-        fprintf(stderr, "Failed to create socket (WSA error %d).\n", WSAGetLastError());
+    mm_socket_t server_sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (server_sock == MM_INVALID_SOCKET) {
+        fprintf(stderr, "Failed to create socket (error %d).\n", mm_last_sock_err());
+#ifdef _WIN32
         WSACleanup();
+#endif
         return 1;
     }
 
@@ -385,24 +431,32 @@ int runHttpServer(MedMateApp *app, const char *host, int port) {
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_port = htons((unsigned short)port);
-    addr.sin_addr.s_addr = inet_addr(bind_host);
-    if (addr.sin_addr.s_addr == INADDR_NONE) {
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (strcmp(bind_host, "0.0.0.0") == 0) {
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    } else {
+        addr.sin_addr.s_addr = inet_addr(bind_host);
+        if (addr.sin_addr.s_addr == INADDR_NONE) {
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        }
     }
 
-    if (bind(server_sock, (struct sockaddr *)&addr, sizeof(addr)) == SOCKET_ERROR) {
-        fprintf(stderr, "Failed to bind %s:%d (WSA error %d).\n",
-                bind_host, port, WSAGetLastError());
-        closesocket(server_sock);
+    if (bind(server_sock, (struct sockaddr *)&addr, sizeof(addr)) == MM_SOCKET_ERROR) {
+        fprintf(stderr, "Failed to bind %s:%d (error %d).\n",
+                bind_host, port, mm_last_sock_err());
+        mm_close_socket(server_sock);
+#ifdef _WIN32
         WSACleanup();
+#endif
         return 1;
     }
 
-    if (listen(server_sock, 16) == SOCKET_ERROR) {
-        fprintf(stderr, "Failed to listen on %s:%d (WSA error %d).\n",
-                bind_host, port, WSAGetLastError());
-        closesocket(server_sock);
+    if (listen(server_sock, 16) == MM_SOCKET_ERROR) {
+        fprintf(stderr, "Failed to listen on %s:%d (error %d).\n",
+                bind_host, port, mm_last_sock_err());
+        mm_close_socket(server_sock);
+#ifdef _WIN32
         WSACleanup();
+#endif
         return 1;
     }
 
@@ -422,38 +476,30 @@ int runHttpServer(MedMateApp *app, const char *host, int port) {
 
     while (!g_stop_requested) {
         struct sockaddr_in client_addr;
+#ifdef _WIN32
         int client_len = (int)sizeof(client_addr);
-        SOCKET client_sock = accept(server_sock, (struct sockaddr *)&client_addr, &client_len);
-        if (client_sock == INVALID_SOCKET) {
+#else
+        socklen_t client_len = (socklen_t)sizeof(client_addr);
+#endif
+        mm_socket_t client_sock = accept(server_sock, (struct sockaddr *)&client_addr, &client_len);
+        if (client_sock == MM_INVALID_SOCKET) {
             if (g_stop_requested) {
                 break;
             }
             continue;
         }
         handleClientConnection(app, client_sock);
-        closesocket(client_sock);
+        mm_close_socket(client_sock);
     }
 
-    if (g_listen_socket != INVALID_SOCKET) {
-        closesocket(g_listen_socket);
-        g_listen_socket = INVALID_SOCKET;
+    if (g_listen_socket != MM_INVALID_SOCKET) {
+        mm_close_socket(g_listen_socket);
+        g_listen_socket = MM_INVALID_SOCKET;
     }
+#ifdef _WIN32
     SetConsoleCtrlHandler(consoleCtrlHandler, FALSE);
     WSACleanup();
+#endif
     printf("MedMate HTTP Server stopped cleanly.\n");
     return 0;
 }
-
-#else
-
-void requestServerStop(void) {}
-
-int runHttpServer(MedMateApp *app, const char *host, int port) {
-    (void)app;
-    (void)host;
-    (void)port;
-    fprintf(stderr, "HTTP server currently targets Windows (Winsock2).\n");
-    return 1;
-}
-
-#endif /* _WIN32 */

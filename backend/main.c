@@ -117,9 +117,13 @@ static void printUsage(const char *prog) {
 
 int main(int argc, char *argv[]) {
     bool demo_mode = false;
-    const char *host = MEDMATE_DEFAULT_HOST;
-    const char *db_path = MEDMATE_DEFAULT_DB_PATH;
-    int port = MEDMATE_DEFAULT_PORT;
+    const char *env_host = getenv("MEDMATE_HOST");
+    const char *env_db = getenv("MEDMATE_DB_PATH");
+    const char *env_port = getenv("PORT");
+
+    const char *host = (env_host != NULL && env_host[0] != '\0') ? env_host : MEDMATE_DEFAULT_HOST;
+    const char *db_path = (env_db != NULL && env_db[0] != '\0') ? env_db : MEDMATE_DEFAULT_DB_PATH;
+    int port = (env_port != NULL && atoi(env_port) > 0) ? atoi(env_port) : MEDMATE_DEFAULT_PORT;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--version") == 0) {

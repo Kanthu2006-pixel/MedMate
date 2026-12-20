@@ -1,7 +1,11 @@
 /* MedMate API Service — Single source of truth for backend requests & session token */
 
 const MedMateAPI = (() => {
-  const BASE_URL = "http://127.0.0.1:8080";
+  const configuredUrl =
+    typeof window !== "undefined" && typeof window.MEDMATE_API_BASE_URL === "string"
+      ? window.MEDMATE_API_BASE_URL.trim().replace(/\/+$/, "")
+      : "";
+  const BASE_URL = configuredUrl || "http://127.0.0.1:8080";
   const TOKEN_STORAGE_KEY = "medmate_session_token";
   const OFFLINE_MESSAGE =
     "MedMate server is not running. Start the server and try again.";
